@@ -1,0 +1,110 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>Uplink</title>
+<style>
+:root{--a:#00e5ff;--b:#ff2bd6}
+*{box-sizing:border-box;margin:0}
+body{height:100dvh;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);color:#dff8ff;font:16px -apple-system,sans-serif;background:linear-gradient(transparent 96%,#0ff2 0) 0 0/40px 40px,linear-gradient(90deg,transparent 96%,#0ff2 0) 0 0/40px 40px,#050818;animation:grid 3s linear infinite}
+@keyframes grid{to{background-position:0 40px,40px 0}}
+header,footer{display:flex;gap:8px;align-items:center;padding:10px 12px;background:#0c1230;box-shadow:0 0 16px #00e5ff88}
+header b{flex:1;letter-spacing:3px;text-shadow:0 0 10px var(--a),2px 0 var(--b)}
+button{border:1px solid var(--a);border-radius:4px 14px;background:#111a3d;color:#fff;font:inherit;padding:8px 14px}
+#chat{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:4px}
+.bubble{max-width:80%;align-self:flex-start;padding:9px 14px;border:1px solid var(--b);border-radius:2px 16px;background:#111a3d;box-shadow:0 0 10px var(--b);white-space:pre-wrap;overflow-wrap:anywhere;margin-top:6px}
+.mine{align-self:flex-end;border-color:var(--a);border-radius:16px 2px;box-shadow:0 0 10px var(--a)}
+small{font-size:11px;color:var(--a);align-self:flex-start}.mine+small{align-self:flex-end}
+.new{animation:warp .5s ease-out}
+@keyframes warp{from{opacity:0;transform:scaleX(1.5) scaleY(.1);filter:brightness(4) blur(6px)}}
+textarea{flex:1;min-width:0;resize:none;border:1px solid var(--a);border-radius:4px 14px;background:#111a3d;color:inherit;font:inherit;padding:9px 12px}
+#picker{display:none;grid-template-columns:repeat(6,1fr);gap:6px;padding:8px}#picker.open{display:grid}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
+</style></head><body>
+<header><b>⚡ UPLINK</b><button id="login">Sign in</button></header>
+<div id="chat"></div><div id="picker"></div>
+<footer><button id="emoji">😊</button><textarea id="box" rows="1" placeholder="Message"></textarea><button id="send">➤</button></footer>
+<script>
+const CLIENT_ID="PASTE_YOUR_CLIENT_ID.apps.googleusercontent.com";
+
+const $=s=>document.querySelector(s), chat=$("#chat"), box=$("#box");
+const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
+const here=location.origin+location.pathname;
+
+// Google sends the sign-in token back in the address
+const back=new URLSearchParams(location.hash.slice(1));
+if(back.get("access_token")&&back.get("state")===store.get("state")){
+ store.set("token",back.get("access_token"));store.set("expires",Date.now()+back.get("expires_in")*1000)}
+if(location.hash)history.replaceState(null,"",here);
+const signedIn=()=>Date.now()<+store.get("expires");
+function signIn(){
+ const state=crypto.randomUUID();store.set("state",state);
+ location.href="https://accounts.google.com/o/oauth2/v2/auth?"+new URLSearchParams({client_id:CLIENT_ID,redirect_uri:here,response_type:"token",state,
+  scope:"https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"})}
+$("#login").onclick=signIn;
+
+let friend=store.get("friend");
+while(!friend){friend=(prompt("Your friend's email address")||"").trim().toLowerCase();
+ if(!/^\S+@\S+\.\S+$/.test(friend))friend="";else store.set("friend",friend)}
+
+async function gmail(path,body){
+ const r=await fetch("https://gmail.googleapis.com/gmail/v1/users/me/"+path,{method:body?"POST":"GET",
+  headers:{Authorization:"Bearer "+store.get("token"),"Content-Type":"application/json"},body:body&&JSON.stringify(body)});
+ if(r.status==401)store.set("expires",0);
+ if(!r.ok)throw Error((await r.json()).error.message);
+ return r.json()}
+
+const decode=d=>new TextDecoder().decode(Uint8Array.from(atob(d.replace(/-/g,"+").replace(/_/g,"/")),c=>c.charCodeAt(0)));
+const encode=t=>btoa(String.fromCharCode(...new TextEncoder().encode(t)));
+function plain(part){
+ if(part.mimeType=="text/plain"&&part.body.data)return decode(part.body.data);
+ for(const p of part.parts||[]){const t=plain(p);if(t)return t}
+ return ""}
+const clean=t=>("\n"+t.replace(/\r/g,"")).split(/\n\s*(?:_{8,}|-{3,}\s*Original Message|From: |On [\s\S]{5,200}?wrote:|-- ?\n|Get Outlook for|Sent from my )/)[0].trim();
+
+const cache=new Map();let busy=false,first=true;
+async function refresh(){
+ $("#login").hidden=signedIn();
+ if(!signedIn()||busy)return;busy=true;
+ try{
+  const list=await gmail("messages?maxResults=40&q="+encodeURIComponent(`{from:${friend} to:${friend}}`));
+  const fresh=(list.messages||[]).filter(m=>!cache.has(m.id));
+  for(const {id} of fresh){
+   const m=await gmail(`messages/${id}?format=full`);
+   const h=n=>(m.payload.headers.find(x=>x.name.toLowerCase()==n)||{}).value||"";
+   cache.set(id,{thread:m.threadId,time:+m.internalDate,mine:(m.labelIds||[]).includes("SENT"),
+    subject:h("subject"),msgId:h("message-id"),refs:h("references"),text:clean(plain(m.payload))||m.snippet||"(open in Gmail)"})}
+  if(fresh.length)draw();first=false;
+ }catch(e){if(signedIn())alert("Gmail error: "+e.message)}
+ busy=false}
+
+function draw(){
+ const old=chat.children.length/2;chat.textContent="";
+ [...cache.values()].sort((a,b)=>a.time-b.time).forEach((m,i)=>{
+  const b=document.createElement("div"),s=document.createElement("small");
+  b.className="bubble"+(m.mine?" mine":"")+(!first&&i>=old?" new":"");b.textContent=m.text;
+  s.textContent=new Date(m.time).toLocaleString([],{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});
+  chat.append(b,s)});
+ chat.scrollTop=chat.scrollHeight}
+
+async function send(){
+ const text=box.value.trim();if(!text)return;
+ if(!signedIn())return signIn();
+ $("#send").disabled=true;
+ try{
+  // reply to the newest "Chat" email so everything stays in one thread
+  const last=[...cache.values()].filter(m=>/^(re:\s*)*chat$/i.test(m.subject)).sort((a,b)=>b.time-a.time)[0];
+  const lines=["To: "+friend,"Subject: "+(last?"Re: Chat":"Chat"),"MIME-Version: 1.0","Content-Type: text/plain; charset=UTF-8","Content-Transfer-Encoding: base64"];
+  if(last)lines.push("In-Reply-To: "+last.msgId,"References: "+(last.refs+" "+last.msgId).trim());
+  const raw=btoa(lines.join("\r\n")+"\r\n\r\n"+encode(text)).replace(/\+/g,"-").replace(/\//g,"_");
+  await gmail("messages/send",{raw,threadId:last&&last.thread});
+  box.value="";$("#picker").classList.remove("open");setTimeout(refresh,800);
+ }catch(e){alert("Not sent: "+e.message)}
+ $("#send").disabled=false}
+
+"😊 😂 🥰 😍 😭 😎 🤔 🙄 👍 🙏 👀 💀 🔥 ✨ 🎉 ❤️ 💜 💯".split(" ").forEach(e=>{
+ const b=document.createElement("button");b.textContent=e;b.onclick=()=>box.value+=e;$("#picker").append(b)});
+$("#emoji").onclick=()=>$("#picker").classList.toggle("open");
+$("#send").onclick=send;
+refresh();setInterval(refresh,10000);
+</script></body></html>
